@@ -3,14 +3,27 @@ package ipc
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
+	"time"
 )
 
 const (
 	SocketPath = "/run/pvpn/pvpn.sock"
+
+	// MaxRequestBytes bounds incoming client->daemon IPC requests so a client
+	// cannot exhaust daemon memory with an unterminated or oversized line.
+	MaxRequestBytes = 64 * 1024 // 64 KiB
+
+	// MaxResponseBytes bounds daemon->client messages (including the ~18k-entry
+	// server list response).
+	MaxResponseBytes = 32 * 1024 * 1024 // 32 MiB
 )
+
+var ErrMessageTooLarge = errors.New("ipc message exceeds size limit")
 
 // Request is a command from client to daemon.
 type Request struct {
@@ -115,47 +128,122 @@ func WriteJSON(w io.Writer, v interface{}) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 	data = append(data, '\n')
-	_, err = w.Write(data)
-	return err
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
 }
 
-// ReadJSON reads a newline-delimited JSON message.
+// ReadLineLimited reads a single '\n'-terminated line up to maxBytes.
+// If the line exceeds maxBytes before '\n', it fails immediately with
+// ErrMessageTooLarge without buffering unbounded input.
+func ReadLineLimited(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, ErrMessageTooLarge
+	}
+
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, ErrMessageTooLarge
+			}
+			if len(buf) == 0 {
+				cp := make([]byte, len(frag))
+				copy(cp, frag)
+				return cp, nil
+			}
+			buf = append(buf, frag...)
+			return buf, nil
+		}
+		if err == bufio.ErrBufferFull {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, ErrMessageTooLarge
+			}
+			buf = append(buf, frag...)
+			continue
+		}
+		if len(buf)+len(frag) > maxBytes {
+			return nil, ErrMessageTooLarge
+		}
+		return nil, err
+	}
+}
+
+// ReadJSON reads a bounded newline-delimited JSON request (MaxRequestBytes).
 func ReadJSON(r *bufio.Reader, v interface{}) error {
-	line, err := r.ReadBytes('\n')
+	return ReadJSONLimited(r, v, MaxRequestBytes)
+}
+
+// ReadJSONLimited reads a newline-delimited JSON message up to maxBytes.
+func ReadJSONLimited(r *bufio.Reader, v interface{}, maxBytes int) error {
+	line, err := ReadLineLimited(r, maxBytes)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(line, v)
 }
 
-// Conn wraps a net.Conn with buffered reading and JSON helpers.
+// Conn wraps a net.Conn with buffered reading and synchronized JSON writes.
 type Conn struct {
-	Raw    net.Conn
-	Reader *bufio.Reader
+	Raw     net.Conn
+	Reader  *bufio.Reader
+	writeMu sync.Mutex
 }
 
 func NewConn(c net.Conn) *Conn {
 	return &Conn{Raw: c, Reader: bufio.NewReader(c)}
 }
 
+func (c *Conn) writeWithTimeout(v interface{}, timeout time.Duration) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if timeout > 0 {
+		if err := c.Raw.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+		defer func() {
+			_ = c.Raw.SetWriteDeadline(time.Time{})
+		}()
+	}
+	return WriteJSON(c.Raw, v)
+}
+
 func (c *Conn) SendRequest(req *Request) error {
-	return WriteJSON(c.Raw, req)
+	return c.writeWithTimeout(req, 5*time.Second)
 }
 
 func (c *Conn) ReadResponse() (*Response, error) {
 	var resp Response
-	if err := ReadJSON(c.Reader, &resp); err != nil {
+	if err := ReadJSONLimited(c.Reader, &resp, MaxResponseBytes); err != nil {
 		return nil, err
 	}
 	return &resp, nil
 }
 
 func (c *Conn) SendResponse(resp *Response) error {
-	return WriteJSON(c.Raw, resp)
+	return c.SendResponseTimeout(resp, 5*time.Second)
+}
+
+func (c *Conn) SendResponseTimeout(resp *Response, timeout time.Duration) error {
+	return c.writeWithTimeout(resp, timeout)
 }
 
 func (c *Conn) SendEvent(evt *Event) error {
-	return WriteJSON(c.Raw, evt)
+	return c.SendEventTimeout(evt, 2*time.Second)
+}
+
+func (c *Conn) SendEventTimeout(evt *Event, timeout time.Duration) error {
+	return c.writeWithTimeout(evt, timeout)
 }
 
 func (c *Conn) Close() error {

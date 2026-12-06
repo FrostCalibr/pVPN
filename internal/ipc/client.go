@@ -12,6 +12,7 @@ type Client struct {
 	mu      sync.Mutex
 	conn    *Conn
 	respCh  chan *Response
+	doneCh  chan struct{}
 	closed  bool
 	closeMu sync.Mutex
 
@@ -34,6 +35,7 @@ func DialPath(path string) (*Client, error) {
 	c := &Client{
 		conn:   NewConn(raw),
 		respCh: make(chan *Response, 4),
+		doneCh: make(chan struct{}),
 	}
 	go c.readLoop()
 	return c, nil
@@ -42,8 +44,9 @@ func DialPath(path string) (*Client, error) {
 // readLoop continuously reads from the socket, dispatching events
 // and routing responses to the response channel.
 func (c *Client) readLoop() {
+	defer close(c.doneCh)
 	for {
-		line, err := c.conn.Reader.ReadBytes('\n')
+		line, err := ReadLineLimited(c.conn.Reader, MaxResponseBytes)
 		if err != nil {
 			c.closeMu.Lock()
 			closed := c.closed
@@ -100,11 +103,15 @@ func (c *Client) Do(command string, params interface{}) (*Response, error) {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 
-	resp := <-c.respCh
-	if resp == nil {
+	select {
+	case resp := <-c.respCh:
+		if resp == nil {
+			return nil, fmt.Errorf("connection closed")
+		}
+		return resp, nil
+	case <-c.doneCh:
 		return nil, fmt.Errorf("connection closed")
 	}
-	return resp, nil
 }
 
 func (c *Client) Status() (*StatusData, error) {

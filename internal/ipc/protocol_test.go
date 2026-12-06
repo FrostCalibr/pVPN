@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -322,4 +324,48 @@ func TestWireFormat_LineDelimited(t *testing.T) {
 	if r1.Command != "status" || r2.Command != "disconnect" {
 		t.Errorf("got %q, %q", r1.Command, r2.Command)
 	}
+}
+
+func TestReadJSON_RejectsOversizedLine(t *testing.T) {
+	// Exceed MaxRequestBytes without any newline.
+	oversized := strings.Repeat("A", MaxRequestBytes+1024)
+	r := bufio.NewReader(strings.NewReader(oversized))
+	var req Request
+	err := ReadJSON(r, &req)
+	if !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("ReadJSON oversized err = %v, want ErrMessageTooLarge", err)
+	}
+}
+
+func TestReadLineLimited_ExactBoundaryAndMultiBuffer(t *testing.T) {
+	// Larger than bufio's 4096-byte buffer, smaller than MaxRequestBytes.
+	payload := `{"command":"login","params":{"u":"` + strings.Repeat("x", 10000) + `"}}` + "\n"
+	r := bufio.NewReader(strings.NewReader(payload))
+	var req Request
+	if err := ReadJSON(r, &req); err != nil {
+		t.Fatalf("valid 10KB JSON rejected: %v", err)
+	}
+	if req.Command != "login" {
+		t.Fatalf("command = %q, want login", req.Command)
+	}
+
+	// Exact maxBytes with newline succeeds; maxBytes+1 fails.
+	exact := strings.Repeat("a", 63) + "\n"
+	if _, err := ReadLineLimited(bufio.NewReader(strings.NewReader(exact)), 64); err != nil {
+		t.Fatalf("exact boundary failed: %v", err)
+	}
+	if _, err := ReadLineLimited(bufio.NewReader(strings.NewReader(exact)), 63); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("maxBytes-1 err = %v, want ErrMessageTooLarge", err)
+	}
+}
+
+func FuzzReadJSON(f *testing.F) {
+	f.Add([]byte("{\"command\":\"status\"}\n"))
+	f.Add([]byte("{\"command\":\"connect\",\"params\":{\"server\":\"US#1\"}}\n"))
+	f.Add([]byte("{bad json\n"))
+	f.Add([]byte(strings.Repeat("x", MaxRequestBytes+10)))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var req Request
+		_ = ReadJSONLimited(bufio.NewReader(bytes.NewReader(data)), &req, 4096)
+	})
 }

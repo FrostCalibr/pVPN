@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -20,6 +21,27 @@ import (
 	"github.com/YourDoritos/pvpn/internal/vpn"
 )
 
+const (
+	defaultMaxClients   = 64
+	ipcFrameReadTimeout = 5 * time.Second
+	ipcWriteTimeout     = 2 * time.Second
+	clientEventBuffer   = 64
+)
+
+type clientState struct {
+	conn   *ipc.Conn
+	events chan *ipc.Event
+	done   chan struct{}
+	once   sync.Once
+}
+
+func (cs *clientState) close() {
+	cs.once.Do(func() {
+		close(cs.done)
+		_ = cs.conn.Close()
+	})
+}
+
 // Daemon is the privileged VPN service.
 type Daemon struct {
 	mu sync.RWMutex
@@ -33,6 +55,12 @@ type Daemon struct {
 	// (the data RWMutex) is deliberately NOT held for the full connect
 	// because cmdStatus acquires d.mu.RLock and must stay responsive.
 	connectMu sync.Mutex
+
+	// connectGen and connectCancel (guarded by mu) track connection/disconnection
+	// intent so a cancelled or superseded connect attempt cannot publish itself
+	// as active after cmdDisconnect/cmdLogout or a newer cmdConnect.
+	connectGen    uint64
+	connectCancel context.CancelFunc
 
 	// initSessionMu gates retries of initSession from the wake / network
 	// change handlers. If the boot-time initSession failed (e.g. WiFi
@@ -50,8 +78,10 @@ type Daemon struct {
 	serverList []api.LogicalServer
 
 	// Connected IPC clients for push events
-	clients   map[*ipc.Conn]struct{}
-	clientsMu sync.RWMutex
+	clients      map[*ipc.Conn]*clientState
+	clientsMu    sync.RWMutex
+	maxClients   int
+	frameTimeout time.Duration
 
 	sessionReady chan struct{} // closed when initSession completes
 
@@ -84,7 +114,9 @@ func New(cfg *config.Config, client *api.Client, store *api.SessionStore) *Daemo
 		cfg:          cfg,
 		client:       client,
 		store:        store,
-		clients:      make(map[*ipc.Conn]struct{}),
+		clients:      make(map[*ipc.Conn]*clientState),
+		maxClients:   defaultMaxClients,
+		frameTimeout: ipcFrameReadTimeout,
 		sessionReady: make(chan struct{}),
 		ctx:          ctx,
 		cancel:       cancel,
@@ -189,7 +221,12 @@ func (d *Daemon) Run(socketPath string) error {
 				continue
 			}
 		}
-		go d.handleClient(ipc.NewConn(conn))
+		cs, ok := d.registerClient(ipc.NewConn(conn))
+		if !ok {
+			_ = conn.Close()
+			continue
+		}
+		go d.handleClient(cs)
 	}
 }
 
@@ -201,12 +238,33 @@ func (d *Daemon) Stop() {
 	if d.listener != nil {
 		d.listener.Close()
 	}
-	d.mu.RLock()
+
+	// Close all IPC clients so handler/writer goroutines exit.
+	d.clientsMu.Lock()
+	for _, cs := range d.clients {
+		cs.close()
+	}
+	d.clientsMu.Unlock()
+
+	// Cancel any in-flight connect and wait for it to clean up before ForceCleanup.
+	d.mu.Lock()
+	d.connectGen++
+	if d.connectCancel != nil {
+		d.connectCancel()
+		d.connectCancel = nil
+	}
+	d.mu.Unlock()
+
+	d.connectMu.Lock()
+	d.mu.Lock()
 	conn := d.conn
-	d.mu.RUnlock()
+	d.conn = nil
+	d.mu.Unlock()
 	if conn != nil {
 		conn.Disconnect()
 	}
+	d.connectMu.Unlock()
+
 	vpn.ForceCleanup()
 }
 
@@ -388,32 +446,88 @@ func (d *Daemon) doAutoConnect() {
 	}
 
 	log.Printf("Auto-connecting to %s (%s)...", server.Name, server.ExitCountry)
-	if err := d.doConnect(server, d.cfg.Connection.Protocol); err != nil {
+	gen := d.nextConnectGen()
+	if err := d.doConnect(server, d.cfg.Connection.Protocol, gen); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("Auto-connect failed: %v", err)
 	}
 }
 
-func (d *Daemon) handleClient(c *ipc.Conn) {
-	// Register for push events
+func (d *Daemon) registerClient(c *ipc.Conn) (*clientState, bool) {
 	d.clientsMu.Lock()
-	d.clients[c] = struct{}{}
-	d.clientsMu.Unlock()
+	defer d.clientsMu.Unlock()
 
-	defer func() {
-		d.clientsMu.Lock()
-		delete(d.clients, c)
-		d.clientsMu.Unlock()
-		c.Close()
-	}()
+	if d.maxClients > 0 && len(d.clients) >= d.maxClients {
+		return nil, false
+	}
+	cs := &clientState{
+		conn:   c,
+		events: make(chan *ipc.Event, clientEventBuffer),
+		done:   make(chan struct{}),
+	}
+	d.clients[c] = cs
+	go d.clientWriter(cs)
+	return cs, true
+}
+
+func (d *Daemon) unregisterClient(c *ipc.Conn) {
+	d.clientsMu.Lock()
+	cs := d.clients[c]
+	delete(d.clients, c)
+	d.clientsMu.Unlock()
+	if cs != nil {
+		cs.close()
+	}
+}
+
+func (d *Daemon) clientWriter(cs *clientState) {
+	for {
+		select {
+		case <-cs.done:
+			return
+		case <-d.ctx.Done():
+			cs.close()
+			return
+		case evt := <-cs.events:
+			if err := cs.conn.SendEventTimeout(evt, ipcWriteTimeout); err != nil {
+				cs.close()
+				return
+			}
+		}
+	}
+}
+
+func (d *Daemon) handleClient(cs *clientState) {
+	defer d.unregisterClient(cs.conn)
+
+	timeout := d.frameTimeout
+	if timeout <= 0 {
+		timeout = ipcFrameReadTimeout
+	}
 
 	for {
-		var req ipc.Request
-		if err := ipc.ReadJSON(c.Reader, &req); err != nil {
-			return // client disconnected
+		// Idle between requests: wait without timeout so quiet TUI sessions
+		// stay connected, then enforce a bounded read deadline as soon as
+		// a request frame begins arriving.
+		_ = cs.conn.Raw.SetReadDeadline(time.Time{})
+		if _, err := cs.conn.Reader.Peek(1); err != nil {
+			return
 		}
+		_ = cs.conn.Raw.SetReadDeadline(time.Now().Add(timeout))
 
-		resp := d.handleCommand(&req, c)
-		if err := c.SendResponse(resp); err != nil {
+		var req ipc.Request
+		if err := ipc.ReadJSON(cs.conn.Reader, &req); err != nil {
+			if errors.Is(err, ipc.ErrMessageTooLarge) {
+				_ = cs.conn.SendResponseTimeout(&ipc.Response{
+					OK:    false,
+					Error: err.Error(),
+				}, ipcWriteTimeout)
+			}
+			return
+		}
+		_ = cs.conn.Raw.SetReadDeadline(time.Time{})
+
+		resp := d.handleCommand(&req, cs.conn)
+		if err := cs.conn.SendResponseTimeout(resp, ipcWriteTimeout); err != nil {
 			return
 		}
 	}
@@ -480,12 +594,27 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 			data.ForwardedPort = info.ForwardedPort
 			data.ForwardedProto = info.ForwardedProto
 		}
-		d.mu.RLock()
-		data.Protocol = d.conn.Protocol()
-		d.mu.RUnlock()
+		data.Protocol = conn.Protocol()
 	}
 
 	return &ipc.Response{OK: true, Data: ipc.MarshalData(data)}
+}
+
+func (d *Daemon) nextConnectGen() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.connectGen++
+	if d.connectCancel != nil {
+		d.connectCancel()
+		d.connectCancel = nil
+	}
+	return d.connectGen
+}
+
+func (d *Daemon) isConnectSuperseded(gen uint64) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.connectGen != gen || d.ctx.Err() != nil
 }
 
 func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
@@ -525,12 +654,16 @@ func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
 		protocol = d.cfg.Connection.Protocol
 	}
 
+	gen := d.nextConnectGen()
+
 	// Connect in background, return immediately. The doConnect context
-	// is derived from d.ctx so daemon shutdown cancels it, and capped
-	// at connectTimeout so a stuck attempt doesn't hang forever.
+	// is derived from d.ctx so daemon shutdown or disconnect cancels it.
 	log.Printf("Connecting to %s (%s)...", server.Name, server.ExitCountry)
 	go func() {
-		if err := d.doConnect(server, protocol); err != nil {
+		if err := d.doConnect(server, protocol, gen); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			log.Printf("Connect failed: %v", err)
 			d.broadcast(&ipc.Event{
 				Type: "state-changed",
@@ -545,31 +678,47 @@ func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
 	return &ipc.Response{OK: true}
 }
 
-func (d *Daemon) doConnect(server *api.LogicalServer, protocol string) error {
-	// Serialize concurrent connect requests so two overlapping connects
-	// can't race (F-11). cmdStatus uses d.mu.RLock, so we can't hold
-	// the data lock for the ~3-second connect — this dedicated mutex is
-	// the minimum needed to make connect a critical section.
+func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint64) error {
+	if d.isConnectSuperseded(gen) {
+		return context.Canceled
+	}
+
+	// Serialize concurrent connect/disconnect operations so overlapping
+	// requests cannot race each other into an inconsistent state (F-11 / C-1).
 	d.connectMu.Lock()
 	defer d.connectMu.Unlock()
 
 	d.mu.Lock()
-	// Disconnect existing if any
-	if d.conn != nil {
-		d.conn.Disconnect()
-		d.conn = nil
+	if d.connectGen != gen || d.ctx.Err() != nil {
+		d.mu.Unlock()
+		return context.Canceled
 	}
+	oldConn := d.conn
+	d.conn = nil
+	// Cap the initial connect attempt so a stuck handshake or hung
+	// TLS dial can't wedge the daemon forever. Derived from d.ctx so
+	// daemon shutdown or cmdDisconnect cancels mid-connect.
+	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
+	d.connectCancel = cancel
 	d.mu.Unlock()
+
+	defer func() {
+		cancel()
+		d.mu.Lock()
+		if d.connectGen == gen {
+			d.connectCancel = nil
+		}
+		d.mu.Unlock()
+	}()
+
+	// Disconnect existing if any (outside d.mu)
+	if oldConn != nil {
+		oldConn.Disconnect()
+	}
 
 	// Reload config so we pick up any settings the TUI changed
 	// (kill switch, netshield, etc.) since the daemon started.
 	d.cfg.Reload()
-
-	// Cap the initial connect attempt so a stuck handshake or hung
-	// TLS dial can't wedge the daemon forever. Derived from d.ctx so
-	// daemon shutdown still cancels mid-connect.
-	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
-	defer cancel()
 
 	dnsBackend, err := network.DetectBackend()
 	if err != nil {
@@ -590,7 +739,14 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string) error {
 
 	cert, err := d.client.RequestCert(ctx, kp, certFeatures)
 	if err != nil {
+		if ctx.Err() != nil {
+			return context.Canceled
+		}
 		return fmt.Errorf("request certificate: %w", err)
+	}
+
+	if d.isConnectSuperseded(gen) {
+		return context.Canceled
 	}
 
 	conn := vpn.NewConnection(d.client, dnsBackend)
@@ -626,15 +782,22 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string) error {
 	})
 
 	if err := conn.Connect(ctx, server, kp, cert, certFeatures, d.cfg.Connection.KillSwitch, protocol, d.cfg.DNS.CustomDNS); err != nil {
+		if ctx.Err() != nil {
+			_ = conn.Disconnect()
+			return context.Canceled
+		}
 		return err
+	}
+
+	// Re-check cancellation/disconnect intent AFTER Connect returns so a
+	// cancelled or superseded connection can never publish itself as active.
+	if ctx.Err() != nil || d.isConnectSuperseded(gen) {
+		_ = conn.Disconnect()
+		return context.Canceled
 	}
 
 	// F-11 regression guard: after a successful connect, if the user
 	// wanted a kill switch, verify it's actually loaded in the kernel.
-	// A disagreement between daemon state and kernel state here means
-	// something raced or crashed during setup and the user is not
-	// protected — tear the connection down and fail loudly rather than
-	// silently leave them unprotected.
 	if d.cfg.Connection.KillSwitch {
 		if err := vpn.VerifyKillSwitch(); err != nil {
 			log.Printf("Kill switch verification failed after connect: %v — tearing down", err)
@@ -644,6 +807,11 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string) error {
 	}
 
 	d.mu.Lock()
+	if ctx.Err() != nil || d.connectGen != gen {
+		d.mu.Unlock()
+		_ = conn.Disconnect()
+		return context.Canceled
+	}
 	d.conn = conn
 	d.mu.Unlock()
 
@@ -662,6 +830,13 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string) error {
 }
 
 func (d *Daemon) cmdDisconnect() *ipc.Response {
+	// Invalidate and cancel any in-flight or queued connect attempt first,
+	// then wait for its critical section to finish tearing down.
+	d.nextConnectGen()
+
+	d.connectMu.Lock()
+	defer d.connectMu.Unlock()
+
 	d.mu.Lock()
 	conn := d.conn
 	d.conn = nil
@@ -734,19 +909,28 @@ func (d *Daemon) cmdServers() *ipc.Response {
 }
 
 func (d *Daemon) cmdLogout() *ipc.Response {
+	d.nextConnectGen()
+
+	d.connectMu.Lock()
+	defer d.connectMu.Unlock()
+
 	// Disconnect first if connected
 	d.mu.Lock()
-	if d.conn != nil {
-		d.conn.Disconnect()
-		d.conn = nil
-	}
+	conn := d.conn
+	d.conn = nil
 	d.client.SetSession("", "", "")
 	d.vpnInfo = nil
 	d.serverList = nil
 	d.mu.Unlock()
 
+	if conn != nil {
+		conn.Disconnect()
+	}
+
 	// Delete session file
-	d.store.Delete()
+	if d.store != nil {
+		d.store.Delete()
+	}
 
 	d.broadcast(&ipc.Event{
 		Type: "state-changed",
@@ -909,9 +1093,20 @@ func (d *Daemon) retryInitSessionIfStuck() {
 
 func (d *Daemon) broadcast(evt *ipc.Event) {
 	d.clientsMu.RLock()
-	defer d.clientsMu.RUnlock()
-	for c := range d.clients {
-		c.SendEvent(evt) // ignore errors, client may have disconnected
+	snapshot := make([]*clientState, 0, len(d.clients))
+	for _, cs := range d.clients {
+		snapshot = append(snapshot, cs)
+	}
+	d.clientsMu.RUnlock()
+
+	for _, cs := range snapshot {
+		select {
+		case <-cs.done:
+		case cs.events <- evt:
+		default:
+			// Unresponsive client: close without blocking broadcast or other clients.
+			cs.close()
+		}
 	}
 }
 

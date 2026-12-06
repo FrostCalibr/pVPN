@@ -24,11 +24,18 @@ post_install() {
       echo ":: Migrated config from ${_home}/.config/pvpn/config.toml"
     fi
     if [ ! -f /var/lib/pvpn/session.enc ] && [ -f "${_home}/.local/share/pvpn/session.enc" ]; then
-      cp "${_home}/.local/share/pvpn/session.enc" /var/lib/pvpn/session.enc
-      chown root:pvpn /var/lib/pvpn/session.enc
-      chmod 0660 /var/lib/pvpn/session.enc
+      install -m 0600 -o root -g root "${_home}/.local/share/pvpn/session.enc" /var/lib/pvpn/session.enc
       echo ":: Migrated session from ${_home}/.local/share/pvpn/session.enc"
     fi
+  fi
+
+  if [ -f /var/lib/pvpn/session.enc ]; then
+    chown root:root /var/lib/pvpn/session.enc
+    chmod 0600 /var/lib/pvpn/session.enc
+  fi
+  if [ -f /var/lib/pvpn/session.key ]; then
+    chown root:root /var/lib/pvpn/session.key
+    chmod 0600 /var/lib/pvpn/session.key
   fi
 
   systemctl daemon-reload
@@ -70,11 +77,18 @@ post_upgrade() {
       echo ":: Migrated config from ${_home}/.config/pvpn/config.toml"
     fi
     if [ ! -f /var/lib/pvpn/session.enc ] && [ -f "${_home}/.local/share/pvpn/session.enc" ]; then
-      cp "${_home}/.local/share/pvpn/session.enc" /var/lib/pvpn/session.enc
-      chown root:pvpn /var/lib/pvpn/session.enc
-      chmod 0660 /var/lib/pvpn/session.enc
+      install -m 0600 -o root -g root "${_home}/.local/share/pvpn/session.enc" /var/lib/pvpn/session.enc
       echo ":: Migrated session from ${_home}/.local/share/pvpn/session.enc"
     fi
+  fi
+
+  if [ -f /var/lib/pvpn/session.enc ]; then
+    chown root:root /var/lib/pvpn/session.enc
+    chmod 0600 /var/lib/pvpn/session.enc
+  fi
+  if [ -f /var/lib/pvpn/session.key ]; then
+    chown root:root /var/lib/pvpn/session.key
+    chmod 0600 /var/lib/pvpn/session.key
   fi
 
   systemctl daemon-reload

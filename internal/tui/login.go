@@ -286,6 +286,9 @@ func (m LoginModel) doLogin(client *api.Client, store *api.SessionStore) tea.Cmd
 		if api.Needs2FA(auth) {
 			return login2FAMsg{}
 		}
+		if store == nil {
+			return loginErrMsg{err: fmt.Errorf("pvpnd daemon is not running (standalone mode requires root; start with: sudo systemctl start pvpnd)")}
+		}
 		session := client.GetSession()
 		if err := store.Save(&session); err != nil {
 			return loginErrMsg{err: err}
@@ -314,6 +317,9 @@ func (m LoginModel) do2FA(client *api.Client, store *api.SessionStore) tea.Cmd {
 		}
 		if err := client.Submit2FA(ctx, code); err != nil {
 			return loginErrMsg{err: fmt.Errorf("2FA failed: %w", err)}
+		}
+		if store == nil {
+			return loginErrMsg{err: fmt.Errorf("pvpnd daemon is not running (standalone mode requires root; start with: sudo systemctl start pvpnd)")}
 		}
 		session := client.GetSession()
 		if err := store.Save(&session); err != nil {

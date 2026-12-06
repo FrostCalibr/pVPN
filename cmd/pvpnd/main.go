@@ -151,16 +151,19 @@ func migrateFromHome() {
 	}
 
 	migrations := []struct {
-		oldPath string
-		newPath string
+		oldPath  string
+		newPath  string
+		rootOnly bool
 	}{
 		{
 			filepath.Join(u.HomeDir, ".config", "pvpn", "config.toml"),
 			config.ConfigFile(),
+			false,
 		},
 		{
 			filepath.Join(u.HomeDir, ".local", "share", "pvpn", "session.enc"),
 			config.SessionFile(),
+			true,
 		},
 	}
 
@@ -174,7 +177,11 @@ func migrateFromHome() {
 		if err != nil {
 			continue
 		}
-		dst, err := os.Create(m.newPath)
+		perm := os.FileMode(0o660)
+		if m.rootOnly {
+			perm = 0o600
+		}
+		dst, err := os.OpenFile(m.newPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 		if err != nil {
 			src.Close()
 			log.Printf("Migration: cannot create %s: %v", m.newPath, err)
@@ -189,7 +196,11 @@ func migrateFromHome() {
 		}
 		src.Close()
 		dst.Close()
-		config.FixFileOwnership(m.newPath)
+		if m.rootOnly {
+			config.FixRootOnlyOwnership(m.newPath)
+		} else {
+			config.FixFileOwnership(m.newPath)
+		}
 		log.Printf("Migrated %s → %s", m.oldPath, m.newPath)
 	}
 }

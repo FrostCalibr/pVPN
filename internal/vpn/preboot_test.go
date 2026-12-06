@@ -111,3 +111,47 @@ func TestBuildPrebootRules_NoBroadDNSOrEstablished(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPrebootRules_HasForwardChain(t *testing.T) {
+	rules := buildPrebootRules(net.ParseIP("1.2.3.4"), []net.IP{net.ParseIP("5.6.7.8")})
+	if !strings.Contains(rules, "chain forward {") {
+		t.Fatalf("V-2 regression: preboot ruleset missing forward chain:\n%s", rules)
+	}
+	if !strings.Contains(rules, "type filter hook forward priority filter; policy drop;") {
+		t.Errorf("preboot forward chain missing default-drop policy:\n%s", rules)
+	}
+}
+
+func TestBuildPrebootRules_ForwardChainAllowsTunnelServerAPIAndLAN(t *testing.T) {
+	rules := buildPrebootRules(net.ParseIP("203.0.113.42"), []net.IP{net.ParseIP("185.159.159.148")})
+	fwdStart := strings.Index(rules, "chain forward {")
+	if fwdStart < 0 {
+		t.Fatalf("V-2 regression: forward chain not present:\n%s", rules)
+	}
+	fwdBody := rules[fwdStart:]
+	if end := strings.Index(fwdBody, "\n    }"); end > 0 {
+		fwdBody = fwdBody[:end]
+	}
+
+	required := []string{
+		`oifname "` + InterfaceName + `" accept`,
+		"ip daddr 203.0.113.42 accept",
+		"ip daddr 185.159.159.148 accept",
+		"ip daddr 10.0.0.0/8 accept",
+		"ip daddr 172.16.0.0/12 accept",
+		"ip daddr 192.168.0.0/16 accept",
+		"drop",
+	}
+	for _, r := range required {
+		if !strings.Contains(fwdBody, r) {
+			t.Errorf("preboot forward chain missing %q:\n%s", r, fwdBody)
+		}
+	}
+
+	// Forwarded IPv6 and DHCP/ct-state must NOT be allowed in forward chain.
+	for _, forbidden := range []string{"ip6 ", "ct state established", "dport 53 accept"} {
+		if strings.Contains(fwdBody, forbidden) {
+			t.Errorf("preboot forward chain contains forbidden rule %q:\n%s", forbidden, fwdBody)
+		}
+	}
+}

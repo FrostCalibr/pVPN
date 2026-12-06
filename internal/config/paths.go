@@ -45,6 +45,11 @@ func SessionFile() string {
 	return filepath.Join(DataDir(), "session.enc")
 }
 
+// SessionKeyFile returns the path to the root-only session encryption key.
+func SessionKeyFile() string {
+	return filepath.Join(DataDir(), "session.key")
+}
+
 // ServerCacheFile returns the path to the cached Proton server list.
 // The list is ~18k entries and several MB; caching it means a daemon
 // restart does not need to refetch the single most rate-limited call
@@ -55,8 +60,9 @@ func ServerCacheFile() string {
 
 // EnsureSystemDirs creates the config and data directories with root:pvpn
 // ownership and mode 0750. Must be called as root (typically by the daemon).
-// Also self-heals ownership on existing config.toml and session.enc so they
-// stay root:pvpn 0660 across upgrades.
+// Also self-heals ownership on config.toml (root:pvpn 0660) and restricts
+// session.enc / session.key to root:root 0600 so unprivileged pvpn-group
+// users cannot read or decrypt session tokens.
 func EnsureSystemDirs() error {
 	grp, err := user.LookupGroup(SocketGroup)
 	if err != nil {
@@ -80,13 +86,14 @@ func EnsureSystemDirs() error {
 		}
 	}
 
-	// Self-heal ownership of shared files so TUI (pvpn group) can read them
-	for _, p := range []string{ConfigFile(), SessionFile()} {
-		if _, err := os.Stat(p); err == nil {
-			os.Chown(p, 0, gid)
-			os.Chmod(p, 0660)
-		}
+	// Self-heal ownership of shared config so TUI (pvpn group) can read/save it.
+	if _, err := os.Stat(ConfigFile()); err == nil {
+		os.Chown(ConfigFile(), 0, gid)
+		os.Chmod(ConfigFile(), 0660)
 	}
+
+	// Session secrets must be readable and writable only by root.
+	FixRootOnlyOwnership(SessionFile(), SessionKeyFile())
 
 	return nil
 }
@@ -116,6 +123,20 @@ func EnsureDirs() error {
 // No-op if not running as root or the pvpn group doesn't exist.
 func FixFileOwnership(paths ...string) {
 	fixGroupPermissions(paths...)
+}
+
+// FixRootOnlyOwnership sets existing paths to root:root with mode 0600.
+// No-op if not running as root.
+func FixRootOnlyOwnership(paths ...string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			_ = os.Chown(p, 0, 0)
+			_ = os.Chmod(p, 0600)
+		}
+	}
 }
 
 func fixGroupPermissions(paths ...string) {

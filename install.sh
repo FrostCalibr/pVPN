@@ -170,10 +170,16 @@ if [ -n "$INVOKING_USER" ] && [ "$INVOKING_USER" != "root" ]; then
     fi
     if [ ! -f /var/lib/pvpn/session.enc ] && [ -f "$OLD_SESSION" ]; then
         log "Migrating session from ${OLD_SESSION}..."
-        cp "$OLD_SESSION" /var/lib/pvpn/session.enc
-        chown root:"$GROUP" /var/lib/pvpn/session.enc
-        chmod 0660 /var/lib/pvpn/session.enc
+        install -m 0600 -o root -g root "$OLD_SESSION" /var/lib/pvpn/session.enc
     fi
+fi
+if [ -f /var/lib/pvpn/session.enc ]; then
+    chown root:root /var/lib/pvpn/session.enc
+    chmod 0600 /var/lib/pvpn/session.enc
+fi
+if [ -f /var/lib/pvpn/session.key ]; then
+    chown root:root /var/lib/pvpn/session.key
+    chmod 0600 /var/lib/pvpn/session.key
 fi
 
 log "Installing pvpn-preboot-killswitch.service..."

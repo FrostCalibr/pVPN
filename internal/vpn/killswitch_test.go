@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -252,5 +253,202 @@ func TestBuildRules_StableAcrossServerIPs(t *testing.T) {
 	}
 	if stripServerLine(a) != stripServerLine(b) {
 		t.Errorf("ruleset structure differs between server IPs (only the\nserver-IP line should vary)")
+	}
+}
+
+func TestKillSwitch_AtomicEnableAndFailureStages(t *testing.T) {
+	srv1 := net.ParseIP("198.51.100.10")
+	srv2 := net.ParseIP("203.0.113.20")
+	api1 := []net.IP{net.ParseIP("185.159.159.148")}
+	api2 := []net.IP{net.ParseIP("185.159.158.10")}
+
+	t.Run("initial_nft_apply_failure_does_not_enable_or_clear_preboot", func(t *testing.T) {
+		var calls [][]string
+		clearCalls := 0
+		writeCalls := 0
+		ks := newKillSwitchWithHooks(
+			func(stdin string, args ...string) ([]byte, error) {
+				calls = append(calls, args)
+				return []byte("syntax error"), fmt.Errorf("exit 1")
+			},
+			func(net.IP, []net.IP) error { writeCalls++; return nil },
+			func() error { clearCalls++; return nil },
+		)
+
+		if err := ks.Enable(srv1, api1); err == nil {
+			t.Fatal("expected Enable to fail")
+		}
+		if ks.IsEnabled() {
+			t.Fatal("ks.IsEnabled() must remain false on initial failure")
+		}
+		if len(calls) != 1 || calls[0][0] != "-f" {
+			t.Fatalf("expected single atomic nft -f - call without prior delete, got %v", calls)
+		}
+		if clearCalls != 0 || writeCalls != 0 {
+			t.Fatalf("expected 0 preboot clear/write calls on failure, got clear=%d write=%d", clearCalls, writeCalls)
+		}
+	})
+
+	t.Run("replacement_nft_failure_preserves_previous_state_and_preboot", func(t *testing.T) {
+		failNext := false
+		clearCalls := 0
+		var persistedSrv net.IP
+		var persistedAPIs []net.IP
+
+		ks := newKillSwitchWithHooks(
+			func(stdin string, args ...string) ([]byte, error) {
+				if failNext {
+					return []byte("batch failed"), fmt.Errorf("exit 1")
+				}
+				return nil, nil
+			},
+			func(s net.IP, a []net.IP) error {
+				persistedSrv = s
+				persistedAPIs = a
+				return nil
+			},
+			func() error { clearCalls++; return nil },
+		)
+
+		if err := ks.Enable(srv1, api1); err != nil {
+			t.Fatalf("initial Enable failed: %v", err)
+		}
+		if !ks.IsEnabled() {
+			t.Fatal("expected enabled after initial Enable")
+		}
+
+		failNext = true
+		if err := ks.Enable(srv2, api2); err == nil {
+			t.Fatal("expected replacement Enable to fail")
+		}
+		if !ks.IsEnabled() {
+			t.Fatal("ks.IsEnabled() must remain true after failed replacement")
+		}
+		if !ks.lastServerIP.Equal(srv1) || len(ks.lastAPIIPs) != 1 || !ks.lastAPIIPs[0].Equal(api1[0]) {
+			t.Fatalf("previous server/API state overwritten on failed replacement: srv=%v apis=%v", ks.lastServerIP, ks.lastAPIIPs)
+		}
+		if clearCalls != 0 {
+			t.Fatalf("ClearPrebootKillSwitch called %d times during replacement, want 0", clearCalls)
+		}
+		if !persistedSrv.Equal(srv1) || len(persistedAPIs) != 1 || !persistedAPIs[0].Equal(api1[0]) {
+			t.Fatalf("persisted preboot state overwritten: srv=%v apis=%v", persistedSrv, persistedAPIs)
+		}
+	})
+
+	t.Run("invalid_server_or_api_ip_fails_before_touching_nft", func(t *testing.T) {
+		nftCalls := 0
+		clearCalls := 0
+		ks := newKillSwitchWithHooks(
+			func(string, ...string) ([]byte, error) { nftCalls++; return nil, nil },
+			func(net.IP, []net.IP) error { return nil },
+			func() error { clearCalls++; return nil },
+		)
+		if err := ks.Enable(srv1, api1); err != nil {
+			t.Fatal(err)
+		}
+		nftCalls = 0
+
+		if err := ks.Enable(net.ParseIP("2001:db8::1"), api1); err == nil {
+			t.Fatal("expected IPv6 serverIP to be rejected")
+		}
+		if err := ks.Enable(srv2, []net.IP{net.IP{1, 2}}); err == nil {
+			t.Fatal("expected malformed apiIP to be rejected")
+		}
+		if nftCalls != 0 || clearCalls != 0 || !ks.IsEnabled() {
+			t.Fatalf("invalid input touched nft/state: nftCalls=%d clearCalls=%d enabled=%v", nftCalls, clearCalls, ks.IsEnabled())
+		}
+	})
+
+	t.Run("preboot_write_failure_keeps_runtime_killswitch_active", func(t *testing.T) {
+		ks := newKillSwitchWithHooks(
+			func(string, ...string) ([]byte, error) { return nil, nil },
+			func(net.IP, []net.IP) error { return fmt.Errorf("disk full") },
+			func() error { return nil },
+		)
+		if err := ks.Enable(srv1, api1); err != nil {
+			t.Fatalf("Enable should succeed best-effort when preboot write fails: %v", err)
+		}
+		if !ks.IsEnabled() {
+			t.Fatal("runtime kill switch should remain enabled")
+		}
+	})
+
+	t.Run("refresh_api_ips_atomic_and_preserves_on_error", func(t *testing.T) {
+		var scripts []string
+		failRefresh := false
+		ks := newKillSwitchWithHooks(
+			func(stdin string, args ...string) ([]byte, error) {
+				scripts = append(scripts, stdin)
+				if failRefresh {
+					return []byte("nft error"), fmt.Errorf("exit 1")
+				}
+				return nil, nil
+			},
+			func(net.IP, []net.IP) error { return nil },
+			func() error { return nil },
+		)
+		if err := ks.Enable(srv1, api1); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(scripts[0], "elements = { 185.159.159.148 }") {
+			t.Fatalf("atomic enable script missing inline seeded API IP:\n%s", scripts[0])
+		}
+
+		failRefresh = true
+		if err := ks.RefreshAPIIPs(api2); err == nil {
+			t.Fatal("expected RefreshAPIIPs error")
+		}
+		if len(ks.lastAPIIPs) != 1 || !ks.lastAPIIPs[0].Equal(api1[0]) {
+			t.Fatalf("lastAPIIPs mutated on failed RefreshAPIIPs: %v", ks.lastAPIIPs)
+		}
+		if !strings.Contains(scripts[1], "flush set inet "+tableName+" "+reconnectSet) {
+			t.Fatalf("RefreshAPIIPs script did not flush set atomically:\n%s", scripts[1])
+		}
+	})
+
+	t.Run("disable_failure_with_live_table_preserves_enabled_state", func(t *testing.T) {
+		clearCalls := 0
+		ks := newKillSwitchWithHooks(
+			func(stdin string, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "delete" {
+					return []byte("permission denied"), fmt.Errorf("exit 1")
+				}
+				// list succeeds -> table still exists
+				return []byte("table inet pvpn_killswitch {}"), nil
+			},
+			func(net.IP, []net.IP) error { return nil },
+			func() error { clearCalls++; return nil },
+		)
+		if err := ks.Enable(srv1, api1); err != nil {
+			t.Fatal(err)
+		}
+		if err := ks.Disable(); err == nil {
+			t.Fatal("expected Disable error when delete fails and table remains")
+		}
+		if !ks.IsEnabled() {
+			t.Fatal("ks.IsEnabled() must remain true when table still exists in kernel")
+		}
+		if clearCalls != 0 {
+			t.Fatalf("ClearPrebootKillSwitch called despite live table: %d", clearCalls)
+		}
+	})
+}
+
+func TestVerifyKillSwitchOutput_RequiresBothChainsPolicyDrop(t *testing.T) {
+	valid := `table inet pvpn_killswitch {
+	chain output {
+		type filter hook output priority filter; policy drop;
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+}`
+	if err := verifyKillSwitchOutput(valid); err != nil {
+		t.Fatalf("valid output rejected: %v", err)
+	}
+
+	fwdAccept := strings.Replace(valid, "forward priority filter; policy drop;", "forward priority filter; policy accept;", 1)
+	if err := verifyKillSwitchOutput(fwdAccept); err == nil {
+		t.Fatal("expected verifyKillSwitchOutput to reject policy accept on forward chain")
 	}
 }

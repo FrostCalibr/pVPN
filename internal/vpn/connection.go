@@ -287,9 +287,15 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 	// toggled off without a reconnect, or daemon crashed mid-flow),
 	// we tear it down here so the handshake can go through.
 	if enableKillSwitch {
-		ks, err := NewKillSwitch()
-		if err != nil {
-			return fmt.Errorf("create kill switch: %w", err)
+		c.mu.RLock()
+		ks := c.ks
+		c.mu.RUnlock()
+		if ks == nil {
+			var err error
+			ks, err = NewKillSwitch()
+			if err != nil {
+				return fmt.Errorf("create kill switch: %w", err)
+			}
 		}
 		// Prefer the pinned API IPs that pvpnd loaded at startup from
 		// /var/lib/pvpn/api-ips.txt — at this point in the flow DNS is
@@ -320,11 +326,18 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 		c.ks = ks
 		c.mu.Unlock()
 	} else {
-		// Kill switch not requested but preboot table may still exist.
-		// Tear it down so the handshake can dial out. Matches the
-		// cleanup path in ClearPrebootKillSwitch.
-		exec.Command("nft", "delete", "table", "inet", tableName).Run()
-		_ = ClearPrebootKillSwitch()
+		// Kill switch not requested but preboot/existing table may still exist.
+		// Tear it down so the handshake can dial out.
+		c.mu.Lock()
+		ks := c.ks
+		c.ks = nil
+		c.mu.Unlock()
+		if ks != nil {
+			_ = ks.Disable()
+		} else {
+			exec.Command("nft", "delete", "table", "inet", tableName).Run()
+			_ = ClearPrebootKillSwitch()
+		}
 	}
 
 	// Step 0.5: Apply sysctl hardening (F-10). This closes the ARP/LAN

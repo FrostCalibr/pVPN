@@ -58,27 +58,36 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	store, err := api.NewSessionStore(config.SessionFile())
-	if err != nil {
-		return fmt.Errorf("init session store: %w", err)
-	}
-
-	session, err := store.Load()
-	if err != nil {
-		session = nil
+	var (
+		store   *api.SessionStore
+		session *api.Session
+	)
+	// Session secrets are root-only (0600 root:root). Unprivileged TUI users
+	// authenticate and control VPN state exclusively via the pvpnd IPC socket.
+	if os.Geteuid() == 0 {
+		store, err = api.NewSessionStore(config.SessionFile())
+		if err != nil {
+			return fmt.Errorf("init session store: %w", err)
+		}
+		session, err = store.Load()
+		if err != nil {
+			session = nil
+		}
 	}
 
 	client := api.NewClient(session)
-	client.OnTokenRefresh = func(uid, accessToken, refreshToken string) {
-		// Load existing session to preserve LoginEmail and PrivateKey
-		// which aren't part of the refresh response.
-		existing, _ := store.Load()
-		s := &api.Session{UID: uid, AccessToken: accessToken, RefreshToken: refreshToken}
-		if existing != nil {
-			s.LoginEmail = existing.LoginEmail
-			s.PrivateKey = existing.PrivateKey
+	if store != nil {
+		client.OnTokenRefresh = func(uid, accessToken, refreshToken string) {
+			// Load existing session to preserve LoginEmail and PrivateKey
+			// which aren't part of the refresh response.
+			existing, _ := store.Load()
+			s := &api.Session{UID: uid, AccessToken: accessToken, RefreshToken: refreshToken}
+			if existing != nil {
+				s.LoginEmail = existing.LoginEmail
+				s.PrivateKey = existing.PrivateKey
+			}
+			store.Save(s)
 		}
-		store.Save(s)
 	}
 
 	app := tui.NewApp(client, store, cfg)

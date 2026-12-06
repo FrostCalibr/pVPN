@@ -2,6 +2,7 @@ package network
 
 import (
 	"fmt"
+	"log"
 	"net"
 
 	"github.com/godbus/dbus/v5"
@@ -61,7 +62,9 @@ func (b *ResolvedBackend) SetDNS(ifIndex int, servers []net.IP) error {
 	}
 
 	// SetLinkDefaultRoute — not critical if it fails, log and continue
-	_ = obj.Call("org.freedesktop.resolve1.Manager.SetLinkDefaultRoute", 0, int32(ifIndex), true)
+	if err := obj.Call("org.freedesktop.resolve1.Manager.SetLinkDefaultRoute", 0, int32(ifIndex), true).Err; err != nil {
+		log.Printf("warning: SetLinkDefaultRoute: %v", err)
+	}
 
 	return nil
 }

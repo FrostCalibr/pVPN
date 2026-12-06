@@ -82,10 +82,12 @@ func (b *NMBackend) setDNSViaResolved(ifIndex int, servers []net.IP) error {
 	}
 
 	// SetLinkDefaultRoute — makes resolved prefer this link for all DNS
-	obj.Call("org.freedesktop.resolve1.Manager.SetLinkDefaultRoute", 0, int32(ifIndex), true)
+	if err := obj.Call("org.freedesktop.resolve1.Manager.SetLinkDefaultRoute", 0, int32(ifIndex), true).Err; err != nil {
+		log.Printf("warning: SetLinkDefaultRoute: %v", err)
+	}
 
 	// Flush caches so the new DNS is used immediately
-	obj.Call("org.freedesktop.resolve1.Manager.FlushCaches", 0)
+	_ = obj.Call("org.freedesktop.resolve1.Manager.FlushCaches", 0).Err
 
 	return nil
 }
@@ -98,27 +100,16 @@ func (b *NMBackend) revertDNSViaResolved(ifIndex int) error {
 	return nil
 }
 
+var nmConfPath = "/etc/NetworkManager/conf.d/pvpn-dns.conf"
+
 // --- NM conf.d path (when resolved is not available) ---
 
 func (b *NMBackend) setDNSViaConfD(servers []net.IP) error {
 	// Check if another service owns resolv.conf — if so, the conf.d
-	// approach won't work (they'll overwrite). Skip DNS and warn.
-	if owner := resolvConfOwner(); owner != "" {
-		// NOTE: this returns success while pVPN has NO control of DNS.
-		// The previous comment here claimed queries still go through the
-		// tunnel; that is only true of queries addressed to 10.2.0.1, and
-		// nothing in this branch makes the system send any. The resolver
-		// stays whatever the other manager configured, which is usually
-		// the LAN router, and buildRules deliberately permits LAN egress
-		// so local network access keeps working. Those queries therefore
-		// reach the ISP in plaintext.
-		//
-		// direct.go returns a hard error for this same condition. Making
-		// the two consistent would break connects that currently succeed
-		// (mainly Tailscale users), so it is left as the owner's call
-		// rather than changed silently here.
-		log.Printf("warning: DNS managed by %s — VPN DNS override skipped. VPN tunnel is active; for Proton DNS (NetShield etc.) consider enabling systemd-resolved.", owner)
-		return nil
+	// approach won't work (they'll overwrite or ignore NM). Fail loudly so
+	// Connection.doConnect never reports DNS control when queries would leak.
+	if owner := resolvConfOwner(); owner != "" && owner != "NetworkManager" {
+		return fmt.Errorf("resolv.conf is managed by %s — NetworkManager DNS override will not take effect; enable systemd-resolved or let NetworkManager manage resolv.conf", owner)
 	}
 
 	conf := "[global-dns-domain-*]\nservers="
@@ -130,13 +121,15 @@ func (b *NMBackend) setDNSViaConfD(servers []net.IP) error {
 	}
 	conf += "\n"
 
-	if err := writeFileAtomic("/etc/NetworkManager/conf.d/pvpn-dns.conf", []byte(conf), 0644); err != nil {
+	if err := writeFileAtomic(nmConfPath, []byte(conf), 0644); err != nil {
 		return fmt.Errorf("write NM DNS config: %w", err)
 	}
 	b.usedConfD = true
 
 	nm := b.conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
 	if err := nm.Call("org.freedesktop.NetworkManager.Reload", 0, uint32(0)).Err; err != nil {
+		_ = removeIfExists(nmConfPath)
+		b.usedConfD = false
 		return fmt.Errorf("reload NM: %w", err)
 	}
 
@@ -144,19 +137,19 @@ func (b *NMBackend) setDNSViaConfD(servers []net.IP) error {
 }
 
 func (b *NMBackend) revertConfD() error {
-	const confPath = "/etc/NetworkManager/conf.d/pvpn-dns.conf"
-
 	// Check if our config file exists — if not, nothing to revert
-	if _, err := os.Stat(confPath); os.IsNotExist(err) {
+	if _, err := os.Stat(nmConfPath); os.IsNotExist(err) {
 		return nil
 	}
 
-	if err := removeIfExists(confPath); err != nil {
+	if err := removeIfExists(nmConfPath); err != nil {
 		return fmt.Errorf("remove NM DNS config: %w", err)
 	}
 
 	nm := b.conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
-	nm.Call("org.freedesktop.NetworkManager.Reload", 0, uint32(0))
+	if err := nm.Call("org.freedesktop.NetworkManager.Reload", 0, uint32(0)).Err; err != nil {
+		log.Printf("warning: reload NetworkManager after DNS revert: %v", err)
+	}
 
 	b.usedConfD = false
 	return nil

@@ -61,6 +61,7 @@ type Daemon struct {
 	// as active after cmdDisconnect/cmdLogout or a newer cmdConnect.
 	connectGen    uint64
 	connectCancel context.CancelFunc
+	statsCancel   context.CancelFunc
 
 	// initSessionMu gates retries of initSession from the wake / network
 	// change handlers. If the boot-time initSession failed (e.g. WiFi
@@ -171,6 +172,8 @@ func (d *Daemon) Run(socketPath string) error {
 
 	// Clean up any stale VPN state from a previous daemon instance
 	vpn.ForceCleanup()
+	// Reconcile orphaned preboot/runtime kill switch if disabled in config.toml.
+	vpn.ReconcileKillSwitch(d.cfg.Connection.KillSwitch)
 
 	// Monitor system suspend/resume to trigger VPN reconnection on wake
 	d.sleepMon = newSleepMonitor(d.onSystemWake)
@@ -257,6 +260,7 @@ func (d *Daemon) Stop() {
 
 	d.connectMu.Lock()
 	d.mu.Lock()
+	d.stopStatsBroadcasterLocked()
 	conn := d.conn
 	d.conn = nil
 	d.mu.Unlock()
@@ -813,6 +817,7 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 		return context.Canceled
 	}
 	d.conn = conn
+	d.startStatsBroadcasterLocked(conn)
 	d.mu.Unlock()
 
 	// Reload config from disk before saving so we don't clobber settings
@@ -822,9 +827,6 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 	d.cfg.Server.LastCountry = server.ExitCountry
 	d.cfg.AddHistory(server.Name)
 	d.cfg.Save()
-
-	// Start stats broadcast ticker
-	go d.broadcastStats()
 
 	return nil
 }
@@ -838,6 +840,7 @@ func (d *Daemon) cmdDisconnect() *ipc.Response {
 	defer d.connectMu.Unlock()
 
 	d.mu.Lock()
+	d.stopStatsBroadcasterLocked()
 	conn := d.conn
 	d.conn = nil
 	d.mu.Unlock()
@@ -916,6 +919,7 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 
 	// Disconnect first if connected
 	d.mu.Lock()
+	d.stopStatsBroadcasterLocked()
 	conn := d.conn
 	d.conn = nil
 	d.client.SetSession("", "", "")
@@ -1110,20 +1114,34 @@ func (d *Daemon) broadcast(evt *ipc.Event) {
 	}
 }
 
-func (d *Daemon) broadcastStats() {
+func (d *Daemon) startStatsBroadcasterLocked(conn *vpn.Connection) {
+	d.stopStatsBroadcasterLocked()
+	ctx, cancel := context.WithCancel(d.ctx)
+	d.statsCancel = cancel
+	go d.broadcastStats(ctx, conn)
+}
+
+func (d *Daemon) stopStatsBroadcasterLocked() {
+	if d.statsCancel != nil {
+		d.statsCancel()
+		d.statsCancel = nil
+	}
+}
+
+func (d *Daemon) broadcastStats(ctx context.Context, conn *vpn.Connection) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-d.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			d.mu.RLock()
-			conn := d.conn
+			active := d.conn
 			d.mu.RUnlock()
 
-			if conn == nil {
+			if active == nil || active != conn {
 				return
 			}
 

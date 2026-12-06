@@ -1,9 +1,12 @@
 package vpn
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -22,10 +25,43 @@ import (
 // Flow: app packet -> no mark -> VPN table -> pvpn0 -> WG encrypts -> marks packet
 //
 //	-> main table -> real gateway -> VPN server
+type routeOps struct {
+	ruleAdd      func(*netlink.Rule) error
+	ruleDel      func(*netlink.Rule) error
+	routeAdd     func(*netlink.Route) error
+	cleanupRules func()
+	cleanupRoute func()
+	snapshotLAN  func(int)
+	ipv6Enabled  func() bool
+}
+
+func defaultRouteOps() routeOps {
+	return routeOps{
+		ruleAdd:      netlink.RuleAdd,
+		ruleDel:      netlink.RuleDel,
+		routeAdd:     netlink.RouteAdd,
+		cleanupRules: cleanupRules,
+		cleanupRoute: cleanupRoutes,
+		snapshotLAN:  snapshotLANRoutes,
+		ipv6Enabled:  isIPv6Enabled,
+	}
+}
+
+func isIPv6Enabled() bool {
+	data, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+	if err != nil {
+		// If /proc isn't readable or ipv6 sysctl doesn't exist, check whether
+		// an AF_INET6 socket or route exists; assume enabled unless ENOENT.
+		return !os.IsNotExist(err)
+	}
+	return strings.TrimSpace(string(data)) != "1"
+}
+
 type RouteManager struct {
 	link     netlink.Link
 	serverIP net.IP // WireGuard server endpoint IP (for the F-17 exception below)
 	rules    []*netlink.Rule
+	ops      routeOps
 
 	// OnLog, when set, forwards operator-visible problems to the UI. Set
 	// it directly after construction, as the stealth manager does.
@@ -40,7 +76,7 @@ func (rm *RouteManager) SetOnLog(f func(string)) { rm.onLog = f }
 // VPN policy table so the inbound WireGuard handshake reply is delivered
 // to the local socket instead of being steered into the tunnel.
 func NewRouteManager(link netlink.Link, serverIP net.IP) *RouteManager {
-	return &RouteManager{link: link, serverIP: serverIP}
+	return &RouteManager{link: link, serverIP: serverIP, ops: defaultRouteOps()}
 }
 
 // Up sets up fwmark-based policy routing.
@@ -72,9 +108,13 @@ func NewRouteManager(link netlink.Link, serverIP net.IP) *RouteManager {
 // longer prefix (a TunnelVision-injected /24 for example) won and
 // routed around the tunnel. The suppress rule is no longer used.
 func (rm *RouteManager) Up() error {
+	if rm.ops.ruleAdd == nil {
+		rm.ops = defaultRouteOps()
+	}
+
 	// Clean up any stale rules/routes from a previous session
-	cleanupRules()
-	cleanupRoutes()
+	rm.ops.cleanupRules()
+	rm.ops.cleanupRoute()
 
 	// Priorities must be between other services (e.g., Tailscale at ~5270)
 	// and the default main/default tables (32766/32767).
@@ -88,7 +128,7 @@ func (rm *RouteManager) Up() error {
 	vpnRule.Mark = FWMark
 	vpnRule.Table = RouteTable
 	vpnRule.Priority = basePriority
-	if err := netlink.RuleAdd(vpnRule); err != nil {
+	if err := rm.ops.ruleAdd(vpnRule); err != nil {
 		return fmt.Errorf("add VPN rule: %w", err)
 	}
 	rm.rules = append(rm.rules, vpnRule)
@@ -100,7 +140,7 @@ func (rm *RouteManager) Up() error {
 	fwmarkRule.Mark = FWMark
 	fwmarkRule.Table = 254 // main table
 	fwmarkRule.Priority = basePriority + 1
-	if err := netlink.RuleAdd(fwmarkRule); err != nil {
+	if err := rm.ops.ruleAdd(fwmarkRule); err != nil {
 		rm.Down()
 		return fmt.Errorf("add fwmark rule: %w", err)
 	}
@@ -109,19 +149,25 @@ func (rm *RouteManager) Up() error {
 	// IPv6 — route all unmarked IPv6 into VPN table (where it hits a
 	// blackhole, since Proton tunnels are v4-only). Without this, v6
 	// bypasses the VPN entirely via main's v6 default route.
+	// Fail closed whenever IPv6 is enabled/supported on the kernel; only
+	// tolerate EAFNOSUPPORT/EPROTONOSUPPORT or explicitly disabled IPv6.
 	v6VpnRule := netlink.NewRule()
 	v6VpnRule.Family = unix.AF_INET6
 	v6VpnRule.Invert = true
 	v6VpnRule.Mark = FWMark
 	v6VpnRule.Table = RouteTable
 	v6VpnRule.Priority = basePriority
-	if err := netlink.RuleAdd(v6VpnRule); err != nil {
-		// Non-fatal — some kernels / namespaces lack v6. But log so
-		// we notice if it regresses on a real target. Pre-v0.2.1 this
-		// error was silently dropped.
-		log.Printf("routes: IPv6 policy rule add failed (non-fatal, v6 may leak): %v", err)
+	v6RuleAdded := false
+	if err := rm.ops.ruleAdd(v6VpnRule); err != nil {
+		unsupported := errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)
+		if !unsupported && rm.ops.ipv6Enabled() {
+			rm.Down()
+			return fmt.Errorf("add IPv6 policy rule (would leak IPv6): %w", err)
+		}
+		log.Printf("routes: IPv6 disabled/unsupported, skipping IPv6 policy rule: %v", err)
 	} else {
 		rm.rules = append(rm.rules, v6VpnRule)
+		v6RuleAdded = true
 	}
 
 	// Add default route through VPN interface in our custom table
@@ -132,7 +178,7 @@ func (rm *RouteManager) Up() error {
 		Table:     RouteTable,
 		Scope:     netlink.SCOPE_LINK,
 	}
-	if err := netlink.RouteAdd(vpnRoute); err != nil {
+	if err := rm.ops.routeAdd(vpnRoute); err != nil {
 		rm.Down()
 		return fmt.Errorf("add VPN default route: %w", err)
 	}
@@ -183,13 +229,7 @@ func (rm *RouteManager) Up() error {
 				Table: RouteTable,
 				Type:  unix.RTN_THROW,
 			}
-			if err := netlink.RouteAdd(throwRoute); err != nil {
-				// Non-fatal: on a host with loose or disabled rp_filter
-				// the tunnel works fine without this, so failing the
-				// connect would be worse. But on a strict host the
-				// handshake will now stall, and the whole point of F-17
-				// is to stop that being invisible, so this has to reach
-				// the user's log and not just the daemon's.
+			if err := rm.ops.routeAdd(throwRoute); err != nil {
 				msg := fmt.Sprintf("routes: server throw route add failed: %v (F-17: handshake will stall if rp_filter is strict)", err)
 				log.Print(msg)
 				if rm.onLog != nil {
@@ -199,35 +239,13 @@ func (rm *RouteManager) Up() error {
 		}
 	}
 
-	// F-16a backstop: install an `unreachable default` in the VPN
-	// table with a high metric so it wins if and only if the real
-	// `default dev pvpn0` (metric 0) is gone. When pvpn0 is torn
-	// down — WG crash, link flap, kernel purge of a down-interface
-	// route, reconnect teardown — the metric-0 pvpn0 default
-	// disappears, the metric-9999 unreachable route takes over, and
-	// unmarked traffic continues to fail CLOSED inside the VPN table
-	// instead of falling through to main.
-	//
-	// Without this backstop, the policy-routing lookup at priority
-	// 9999 (`not fwmark → VPN_TABLE`) fails when VPN_TABLE has no
-	// default, and Linux policy routing falls through to the next
-	// matching rule. That would route unmarked traffic via main
-	// (priority 32766), defeating the entire F-13 / F-14 fix the
-	// moment pvpn0 is purged — and in particular, any FORWARDED
-	// traffic (Docker/Podman/KVM bridge/LXC container) would leak
-	// via the real NIC because the kill switch's output-only chain
-	// never inspects forwarded packets. See F-16 in vm-tests/FINDINGS.md.
-	//
-	// Unreachable routes carry no LinkIndex, so the kernel cannot
-	// purge them on an interface-down event. This route persists
-	// for the full lifetime of the VPN table.
 	unreachableDefault := &netlink.Route{
 		Dst:      allIPv4,
 		Table:    RouteTable,
 		Type:     unix.RTN_UNREACHABLE,
 		Priority: unreachableBackstopMetric,
 	}
-	if err := netlink.RouteAdd(unreachableDefault); err != nil {
+	if err := rm.ops.routeAdd(unreachableDefault); err != nil {
 		// Non-fatal: the real default is still installed so normal
 		// operation works. Log loudly because the fail-closed
 		// guarantee is now weakened — a future tunnel flap may leak.
@@ -235,40 +253,22 @@ func (rm *RouteManager) Up() error {
 	}
 
 	// Blackhole IPv6 in the VPN table — Proton tunnels are IPv4-only.
-	// Without this, IPv6 DNS results (AAAA records) cause connections to
-	// hang because there's no IPv6 path through the tunnel. The blackhole
-	// makes IPv6 fail instantly so apps fall back to IPv4 (happy eyeballs).
-	_, allIPv6, _ := net.ParseCIDR("::/0")
-	v6Blackhole := &netlink.Route{
-		Dst:   allIPv6,
-		Table: RouteTable,
-		Type:  unix.RTN_BLACKHOLE,
+	// If v6VpnRule steers unmarked IPv6 into table 51820 without a blackhole
+	// route, Linux policy routing falls through to main and leaks IPv6.
+	if v6RuleAdded {
+		_, allIPv6, _ := net.ParseCIDR("::/0")
+		v6Blackhole := &netlink.Route{
+			Dst:   allIPv6,
+			Table: RouteTable,
+			Type:  unix.RTN_BLACKHOLE,
+		}
+		if err := rm.ops.routeAdd(v6Blackhole); err != nil && !errors.Is(err, unix.EEXIST) {
+			rm.Down()
+			return fmt.Errorf("add IPv6 blackhole route (would leak IPv6): %w", err)
+		}
 	}
-	// Non-fatal — IPv6 just won't fail fast if this errors.
-	_ = netlink.RouteAdd(v6Blackhole)
 
-	// Snapshot the main table's non-default routes into the VPN table.
-	//
-	// This is the counterpart to the TunnelVision fix: because the
-	// NOT-fwmark rule at priority 9999 steers every unmarked packet
-	// into the VPN table BEFORE main is consulted, the VPN table now
-	// needs to contain the legitimate local-network routes that
-	// previously lived only in main (LAN subnet, link-scope routes,
-	// admin-added statics). Without this, pinging the LAN gateway —
-	// or anything else on the local subnet — gets sent out pvpn0 and
-	// dropped, breaking "let LAN devices still reach each other while
-	// the VPN is up" (which is a baseline user expectation).
-	//
-	// The snapshot happens ONCE at connect time. Routes added to main
-	// AFTER connect (e.g., a rogue DHCP option 121 injected mid-
-	// session) are deliberately NOT copied into the VPN table — they
-	// stay invisible to unmarked traffic, which is the whole point of
-	// the F-13 fix.
-	//
-	// Default routes (/0) are excluded from the snapshot because the
-	// VPN table's own default route (added above) is the one we want
-	// to use for internet-bound traffic.
-	snapshotLANRoutes(rm.link.Attrs().Index)
+	rm.ops.snapshotLAN(rm.link.Attrs().Index)
 
 	return nil
 }
@@ -345,11 +345,14 @@ func (rm *RouteManager) RefreshLANSnapshot() {
 
 // Down removes all VPN routes and rules.
 func (rm *RouteManager) Down() error {
+	if rm.ops.ruleDel == nil {
+		rm.ops = defaultRouteOps()
+	}
 	var firstErr error
 
 	// Remove ip rules
 	for _, rule := range rm.rules {
-		if err := netlink.RuleDel(rule); err != nil && firstErr == nil {
+		if err := rm.ops.ruleDel(rule); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("delete rule: %w", err)
 		}
 	}
@@ -357,7 +360,7 @@ func (rm *RouteManager) Down() error {
 
 	// Remove every route in the VPN table (default, v6 blackhole,
 	// and the F-13 LAN snapshot copies).
-	cleanupRoutes()
+	rm.ops.cleanupRoute()
 
 	return firstErr
 }

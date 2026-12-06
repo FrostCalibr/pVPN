@@ -94,7 +94,6 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 				if err := cfg.Save(); err != nil {
 					m.saveErr = err
 					m.saved = false
-					m.saveErr = nil
 					return m, nil
 				}
 				m.saveErr = nil

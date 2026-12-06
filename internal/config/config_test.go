@@ -323,3 +323,16 @@ default_port = 443
 		t.Error("killswitch should default to true for partial config")
 	}
 }
+
+func FuzzConfigLoad(f *testing.F) {
+	f.Add([]byte("[connection]\nprotocol = \"smart\"\nkillswitch = true\n"))
+	f.Add([]byte("{{bad toml"))
+	f.Add([]byte("[dns]\ncustom_dns = [\"1.1.1.1\"]\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dir := t.TempDir()
+		restore := SetDirsForTest(dir, dir)
+		defer restore()
+		_ = os.WriteFile(ConfigFile(), data, 0o600)
+		_, _ = Load()
+	})
+}

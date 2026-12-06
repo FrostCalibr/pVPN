@@ -16,7 +16,8 @@ post_install() {
   # Migrate config and session from old user-home paths (pre-v0.3.0)
   if [ -n "$_user" ] && [ "$_user" != "root" ]; then
     local _home
-    _home=$(eval echo "~${_user}")
+    _home=$(getent passwd "${_user}" | cut -d: -f6 || true)
+    if [ -n "$_home" ]; then
     if [ ! -f /etc/pvpn/config.toml ] && [ -f "${_home}/.config/pvpn/config.toml" ]; then
       cp "${_home}/.config/pvpn/config.toml" /etc/pvpn/config.toml
       chown root:pvpn /etc/pvpn/config.toml
@@ -26,6 +27,7 @@ post_install() {
     if [ ! -f /var/lib/pvpn/session.enc ] && [ -f "${_home}/.local/share/pvpn/session.enc" ]; then
       install -m 0600 -o root -g root "${_home}/.local/share/pvpn/session.enc" /var/lib/pvpn/session.enc
       echo ":: Migrated session from ${_home}/.local/share/pvpn/session.enc"
+    fi
     fi
   fi
 
@@ -39,6 +41,7 @@ post_install() {
   fi
 
   systemctl daemon-reload
+  systemctl enable pvpn-preboot-killswitch.service 2>/dev/null || true
   systemctl enable --now pvpnd
 
   echo ":: pVPN daemon enabled"
@@ -69,7 +72,8 @@ post_upgrade() {
   fi
   if [ -n "$_user" ] && [ "$_user" != "root" ]; then
     local _home
-    _home=$(eval echo "~${_user}")
+    _home=$(getent passwd "${_user}" | cut -d: -f6 || true)
+    if [ -n "$_home" ]; then
     if [ ! -f /etc/pvpn/config.toml ] && [ -f "${_home}/.config/pvpn/config.toml" ]; then
       cp "${_home}/.config/pvpn/config.toml" /etc/pvpn/config.toml
       chown root:pvpn /etc/pvpn/config.toml
@@ -79,6 +83,7 @@ post_upgrade() {
     if [ ! -f /var/lib/pvpn/session.enc ] && [ -f "${_home}/.local/share/pvpn/session.enc" ]; then
       install -m 0600 -o root -g root "${_home}/.local/share/pvpn/session.enc" /var/lib/pvpn/session.enc
       echo ":: Migrated session from ${_home}/.local/share/pvpn/session.enc"
+    fi
     fi
   fi
 
@@ -92,12 +97,14 @@ post_upgrade() {
   fi
 
   systemctl daemon-reload
+  systemctl enable pvpn-preboot-killswitch.service 2>/dev/null || true
   systemctl restart pvpnd 2>/dev/null || true
   echo ":: pVPN daemon restarted"
 }
 
 pre_remove() {
   systemctl disable --now pvpnd 2>/dev/null || true
+  systemctl disable pvpn-preboot-killswitch.service 2>/dev/null || true
 }
 
 post_remove() {

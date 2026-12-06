@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -31,8 +33,20 @@ jobs:
             done
           done
 
-      - name: Generate checksums
-        run: sha256sum pvpn-linux-* pvpnd-linux-* pvpnctl-linux-* > SHA256SUMS
+      - name: Stage systemd units and generate checksums
+        run: |
+          cp dist/pvpnd.service dist/pvpn-preboot-killswitch.service dist/systemd-time-wait-sync-pvpn-override.conf .
+          sha256sum pvpn-linux-* pvpnd-linux-* pvpnctl-linux-* \
+            pvpnd.service pvpn-preboot-killswitch.service systemd-time-wait-sync-pvpn-override.conf > SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            pvpn-linux-*
+            pvpnd-linux-*
+            pvpnctl-linux-*
+            SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v3
@@ -45,6 +59,9 @@ jobs:
             pvpn-linux-arm64
             pvpnd-linux-arm64
             pvpnctl-linux-arm64
+            pvpnd.service
+            pvpn-preboot-killswitch.service
+            systemd-time-wait-sync-pvpn-override.conf
             SHA256SUMS
 
   aur-publish:

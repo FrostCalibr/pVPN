@@ -66,6 +66,10 @@ package() {
   sed 's|ExecStart=/usr/local/bin/pvpnd|ExecStart=/usr/bin/pvpnd|' \
     dist/pvpnd.service | install -Dm644 /dev/stdin \
     "${pkgdir}/usr/lib/systemd/system/pvpnd.service"
+  install -Dm644 dist/pvpn-preboot-killswitch.service \
+    "${pkgdir}/usr/lib/systemd/system/pvpn-preboot-killswitch.service"
+  install -Dm644 dist/systemd-time-wait-sync-pvpn-override.conf \
+    "${pkgdir}/usr/lib/systemd/system/systemd-time-wait-sync.service.d/pvpn-override.conf"
 
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

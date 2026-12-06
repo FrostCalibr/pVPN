@@ -98,17 +98,26 @@ done
 
 log "Downloading checksums..."
 if ! curl -fsSL -o SHA256SUMS "${BASE_URL}/SHA256SUMS"; then
-    warn "SHA256SUMS not published for ${VERSION} — skipping checksum verification."
-    warn "Consider upgrading to a newer release that publishes checksums."
+    if [ "${PVPN_ALLOW_UNVERIFIED_LEGACY:-0}" = "1" ]; then
+        warn "SHA256SUMS not published for ${VERSION} — PVPN_ALLOW_UNVERIFIED_LEGACY=1 set, skipping checksum verification."
+    else
+        die "SHA256SUMS not available for ${VERSION}. Refusing unverified root install (set PVPN_ALLOW_UNVERIFIED_LEGACY=1 only for legacy pre-v0.2.0 releases)."
+    fi
 else
     log "Verifying checksums..."
-    # SHA256SUMS lists files by their release-asset name (e.g.
-    # pvpn-linux-amd64). Rewrite to the local filenames we just saved
-    # so sha256sum -c finds them.
+    # Rewrite asset names to local filenames so sha256sum -c verifies every
+    # binary without relying on --ignore-missing.
     sed -i "s| pvpn-linux-${GOARCH}\$| pvpn|; \
             s| pvpnd-linux-${GOARCH}\$| pvpnd|; \
             s| pvpnctl-linux-${GOARCH}\$| pvpnctl|" SHA256SUMS
-    sha256sum -c --ignore-missing SHA256SUMS || die "Checksum verification failed."
+
+    for bin in pvpn pvpnd pvpnctl; do
+        if ! grep -qE "^[0-9a-fA-F]{64}[[:space:]]+${bin}\$" SHA256SUMS; then
+            die "SHA256SUMS missing entry for ${bin}; aborting install."
+        fi
+        grep -E "^[0-9a-fA-F]{64}[[:space:]]+${bin}\$" SHA256SUMS | sha256sum -c - \
+            || die "Checksum verification failed for ${bin}."
+    done
 fi
 
 log "Downloading systemd unit..."
@@ -117,6 +126,15 @@ curl -fsSL -o pvpn-preboot-killswitch.service "${RAW_URL}/dist/pvpn-preboot-kill
     || die "Failed to fetch pvpn-preboot-killswitch.service"
 curl -fsSL -o systemd-time-wait-sync-pvpn-override.conf "${RAW_URL}/dist/systemd-time-wait-sync-pvpn-override.conf" \
     || die "Failed to fetch systemd-time-wait-sync drop-in"
+
+if [ -f SHA256SUMS ]; then
+    for unit in pvpnd.service pvpn-preboot-killswitch.service systemd-time-wait-sync-pvpn-override.conf; do
+        if grep -qE "^[0-9a-fA-F]{64}[[:space:]]+${unit}\$" SHA256SUMS; then
+            grep -E "^[0-9a-fA-F]{64}[[:space:]]+${unit}\$" SHA256SUMS | sha256sum -c - \
+                || die "Checksum verification failed for ${unit}."
+        fi
+    done
+fi
 
 # --- install -----------------------------------------------------------------
 
@@ -158,7 +176,8 @@ fi
 
 # Migrate config and session from old user-home paths
 if [ -n "$INVOKING_USER" ] && [ "$INVOKING_USER" != "root" ]; then
-    USER_HOME=$(eval echo "~${INVOKING_USER}")
+    USER_HOME=$(getent passwd "$INVOKING_USER" | cut -d: -f6 || true)
+    if [ -n "$USER_HOME" ]; then
     OLD_CONFIG="${USER_HOME}/.config/pvpn/config.toml"
     OLD_SESSION="${USER_HOME}/.local/share/pvpn/session.enc"
 
@@ -171,6 +190,7 @@ if [ -n "$INVOKING_USER" ] && [ "$INVOKING_USER" != "root" ]; then
     if [ ! -f /var/lib/pvpn/session.enc ] && [ -f "$OLD_SESSION" ]; then
         log "Migrating session from ${OLD_SESSION}..."
         install -m 0600 -o root -g root "$OLD_SESSION" /var/lib/pvpn/session.enc
+    fi
     fi
 fi
 if [ -f /var/lib/pvpn/session.enc ]; then

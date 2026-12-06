@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"log"
 	"os"
 	"os/exec"
 
@@ -59,7 +60,34 @@ func ForceCleanup() {
 	// takes over with its runtime rules (via Connection.Connect →
 	// KillSwitch.Enable), which handles the swap atomically.
 	if !prebootStateExists() {
-		exec.Command("nft", "delete", "table", "inet", "pvpn_killswitch").Run()
+		if out, err := exec.Command("nft", "delete", "table", "inet", tableName).CombinedOutput(); err != nil {
+			// Ignore "No such file or directory" (table absent); log if table remains.
+			if _, listErr := exec.Command("nft", "list", "table", "inet", tableName).CombinedOutput(); listErr == nil {
+				log.Printf("cleanup: failed to remove leftover kill switch table: %v: %s", err, string(out))
+			}
+		}
+	}
+}
+
+// ReconcileKillSwitch reconciles persisted preboot/runtime kill-switch state
+// against the configured desired setting (e.g., if KillSwitch was disabled in
+// config.toml while pvpnd was stopped). When desiredEnabled is false, any
+// orphaned nftables kill-switch table and preboot state flag are cleared so the
+// host is not left blackholed.
+func ReconcileKillSwitch(desiredEnabled bool) {
+	if desiredEnabled {
+		return
+	}
+	if prebootStateExists() {
+		log.Printf("cleanup: clearing orphaned kill switch state (killswitch=false in config)")
+	}
+	if err := ClearPrebootKillSwitch(); err != nil {
+		log.Printf("cleanup: failed to clear orphaned preboot state: %v", err)
+	}
+	if out, err := exec.Command("nft", "delete", "table", "inet", tableName).CombinedOutput(); err != nil {
+		if _, listErr := exec.Command("nft", "list", "table", "inet", tableName).CombinedOutput(); listErr == nil {
+			log.Printf("cleanup: failed to delete orphaned kill switch table: %v: %s", err, string(out))
+		}
 	}
 }
 

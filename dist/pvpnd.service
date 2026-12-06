@@ -15,26 +15,35 @@ ExecStart=/usr/local/bin/pvpnd
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=pvpn
-# systemd creates /var/lib/pvpn (mode 0700, owner root) on first start and
-# preserves it across restarts. This holds the daemon's config, session,
-# and preboot kill switch ruleset (F-3 fix).
+# systemd creates /var/lib/pvpn (mode 0750, owner root:pvpn enforced by
+# pvpnd EnsureSystemDirs) and preserves it across restarts. Session secrets
+# inside (session.enc, session.key) remain 0600 root:root.
 StateDirectory=pvpn
-StateDirectoryMode=0700
+StateDirectoryMode=0750
 
 # Network control permissions
-ReadWritePaths=/run/pvpn /etc/resolv.conf /etc/pvpn /var/lib/pvpn
+ReadWritePaths=/run/pvpn /etc/resolv.conf /etc/pvpn /var/lib/pvpn -/etc/NetworkManager/conf.d
 
-# --- Conservative sandboxing ---
-# These are known-safe for a WireGuard-managing root daemon. Stronger
-# options (NoNewPrivileges, ProtectSystem=strict, CapabilityBoundingSet,
-# RestrictAddressFamilies) are deliberately left off because they can
-# break netlink / nftables / DNS manipulation on some systems and need
-# per-system testing.
+# --- Sandboxing ---
+# ProtectKernelTunables is left off because sysctl.go writes
+# /proc/sys/net/ipv4/conf/* (arp_ignore/arp_announce/rp_filter).
+# PrivateDevices is left off because Stealth mode opens /dev/net/tun.
+NoNewPrivileges=true
+ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
 LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
 
 [Install]
 WantedBy=multi-user.target

@@ -1,19 +1,31 @@
 package vpn
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"log"
+	"os"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ProtonVPN/go-vpn-lib/localAgent"
 	"github.com/YourDoritos/pvpn/internal/api"
+	"github.com/YourDoritos/pvpn/internal/config"
 )
 
 const (
 	// LocalAgentHost is the address of the Local Agent on the VPN server.
 	LocalAgentHost = "10.2.0.1:65432"
 
-	// ProtonVPNRootCA is the root CA certificate for verifying the Local Agent server.
+	// caExpiryWarnWindow warns operators before the active Local Agent root CA
+	// expires so trust bundles can be rotated ahead of the cutoff.
+	caExpiryWarnWindow = 90 * 24 * time.Hour
+
+	// ProtonVPNRootCA is the embedded ProtonVPN Root CA certificate for
+	// verifying the Local Agent server (NotAfter: 2027-02-15 14:38:00 UTC).
 	ProtonVPNRootCA = `-----BEGIN CERTIFICATE-----
 MIIFozCCA4ugAwIBAgIBATANBgkqhkiG9w0BAQ0FADBAMQswCQYDVQQGEwJDSDEV
 MBMGA1UEChMMUHJvdG9uVlBOIEFHMRowGAYDVQQDExFQcm90b25WUE4gUm9vdCBD
@@ -49,15 +61,121 @@ A1gTTlpi7A==
 -----END CERTIFICATE-----`
 )
 
+// TrustBundleStatus describes the active Local Agent CA trust bundle.
+type TrustBundleStatus struct {
+	PEM            string
+	Source         string
+	CertCount      int
+	LatestNotAfter time.Time
+	ExpiresSoon    bool
+	Warning        string
+}
+
+// LoadLocalAgentTrustBundle loads and validates the Local Agent CA bundle.
+// If a root-owned rotation bundle exists at config.LocalAgentCAFile(), it is
+// used exclusively (failing closed if invalid/insecure); otherwise the embedded
+// ProtonVPNRootCA is validated. Never falls back to system CAs or insecure TLS.
+func LoadLocalAgentTrustBundle(now time.Time) (*TrustBundleStatus, error) {
+	rotationPath := config.LocalAgentCAFile()
+	info, err := os.Stat(rotationPath)
+	if err == nil {
+		if info.Mode().Perm()&0o022 != 0 {
+			return nil, fmt.Errorf("local agent CA bundle %s has insecure writable permissions %04o (must not be group/world-writable)", rotationPath, info.Mode().Perm())
+		}
+		if os.Geteuid() == 0 {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+				return nil, fmt.Errorf("local agent CA bundle %s must be owned by root (uid=0, got uid=%d)", rotationPath, st.Uid)
+			}
+		}
+		raw, readErr := os.ReadFile(rotationPath)
+		if readErr != nil {
+			return nil, fmt.Errorf("read local agent CA bundle %s: %w", rotationPath, readErr)
+		}
+		status, valErr := validateTrustBundle(string(raw), rotationPath, now)
+		if valErr != nil {
+			return nil, fmt.Errorf("invalid rotation CA bundle %s (refusing insecure fallback): %w", rotationPath, valErr)
+		}
+		return status, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("stat local agent CA bundle %s: %w", rotationPath, err)
+	}
+
+	return validateTrustBundle(ProtonVPNRootCA, "embedded ProtonVPNRootCA", now)
+}
+
+func validateTrustBundle(pemData, source string, now time.Time) (*TrustBundleStatus, error) {
+	rest := []byte(pemData)
+	var validBlocks []string
+	var latestValid time.Time
+	var latestExpired time.Time
+	var commonNames []string
+
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse CA certificate in %s: %w", source, err)
+		}
+		if !cert.IsCA {
+			return nil, fmt.Errorf("non-CA certificate %q in %s", cert.Subject.CommonName, source)
+		}
+		if now.Before(cert.NotBefore) {
+			continue
+		}
+		if now.After(cert.NotAfter) {
+			if cert.NotAfter.After(latestExpired) {
+				latestExpired = cert.NotAfter
+			}
+			continue
+		}
+		validBlocks = append(validBlocks, string(pem.EncodeToMemory(block)))
+		commonNames = append(commonNames, cert.Subject.CommonName)
+		if cert.NotAfter.After(latestValid) {
+			latestValid = cert.NotAfter
+		}
+	}
+
+	if len(validBlocks) == 0 {
+		if !latestExpired.IsZero() {
+			return nil, fmt.Errorf("Local Agent root CA in %s expired on %s — update pVPN or install a rotated Proton CA bundle at %s",
+				source, latestExpired.UTC().Format("2006-01-02 15:04 UTC"), config.LocalAgentCAFile())
+		}
+		return nil, fmt.Errorf("no valid CA certificates found in %s", source)
+	}
+
+	status := &TrustBundleStatus{
+		PEM:            strings.Join(validBlocks, ""),
+		Source:         source,
+		CertCount:      len(validBlocks),
+		LatestNotAfter: latestValid,
+	}
+	if remaining := latestValid.Sub(now); remaining <= caExpiryWarnWindow {
+		status.ExpiresSoon = true
+		days := int(remaining.Hours() / 24)
+		status.Warning = fmt.Sprintf("WARNING: Local Agent root CA (%s, %s) expires in %d days (%s); rotate via %s or update pVPN",
+			strings.Join(commonNames, ", "), source, days, latestValid.UTC().Format("2006-01-02"), config.LocalAgentCAFile())
+	}
+	return status, nil
+}
+
 // LocalAgent wraps the go-vpn-lib localAgent.AgentConnection.
 type LocalAgent struct {
 	mu   sync.RWMutex
 	conn *localAgent.AgentConnection
 
 	// State tracking
-	state   string
-	status  *localAgent.StatusMessage
-	lastErr error
+	state        string
+	status       *localAgent.StatusMessage
+	lastErr      error
+	trustWarning string
 
 	// Channels for synchronization
 	connectedCh chan struct{} // closed when agent reaches "Connected" state
@@ -67,12 +185,32 @@ type LocalAgent struct {
 	onLog func(string)
 }
 
+// SetOnLog sets the log callback safely for concurrent use.
+func (la *LocalAgent) SetOnLog(fn func(string)) {
+	la.mu.Lock()
+	la.onLog = fn
+	warn := la.trustWarning
+	la.mu.Unlock()
+	if warn != "" && fn != nil {
+		fn(warn)
+	}
+}
+
 // NewLocalAgent creates a new Local Agent connection.
 // It connects to the Local Agent server via mTLS using the VPN certificate.
 func NewLocalAgent(kp *api.KeyPair, cert *api.CertificateResponse, serverDomain string, features *localAgent.Features) (*LocalAgent, error) {
+	trust, err := LoadLocalAgentTrustBundle(time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("local agent trust verification: %w", err)
+	}
+	if trust.Warning != "" {
+		log.Print(trust.Warning)
+	}
+
 	la := &LocalAgent{
-		connectedCh: make(chan struct{}),
-		errorCh:     make(chan error, 1),
+		connectedCh:  make(chan struct{}),
+		errorCh:      make(chan error, 1),
+		trustWarning: trust.Warning,
 	}
 
 	clientCertPEM := cert.Certificate
@@ -81,7 +219,7 @@ func NewLocalAgent(kp *api.KeyPair, cert *api.CertificateResponse, serverDomain 
 	conn, err := localAgent.NewAgentConnection(
 		clientCertPEM,
 		clientKeyPEM,
-		ProtonVPNRootCA,
+		trust.PEM,
 		LocalAgentHost,
 		serverDomain,
 		la, // implements NativeClient
@@ -108,7 +246,11 @@ func (la *LocalAgent) WaitConnected(timeout time.Duration) error {
 	case <-time.After(timeout):
 		la.mu.RLock()
 		state := la.state
+		lastErr := la.lastErr
 		la.mu.RUnlock()
+		if lastErr != nil {
+			return fmt.Errorf("local agent timeout waiting for Connected (state=%s, last error=%v)", state, lastErr)
+		}
 		return fmt.Errorf("local agent timeout waiting for Connected (current state: %s)", state)
 	}
 }
@@ -137,14 +279,18 @@ func (la *LocalAgent) SetFeatures(features *localAgent.Features) {
 // NativeClient interface implementation
 
 func (la *LocalAgent) Log(text string) {
-	if la.onLog != nil {
-		la.onLog(text)
+	la.mu.RLock()
+	fn := la.onLog
+	la.mu.RUnlock()
+	if fn != nil {
+		fn(text)
 	}
 }
 
 func (la *LocalAgent) OnState(state string) {
 	la.mu.Lock()
 	la.state = state
+	lastErr := la.lastErr
 	la.mu.Unlock()
 
 	consts := localAgent.Constants()
@@ -159,8 +305,14 @@ func (la *LocalAgent) OnState(state string) {
 	case consts.StateClientCertificateExpiredError,
 		consts.StateClientCertificateUnknownCA,
 		consts.StateServerCertificateError:
+		var msg string
+		if lastErr != nil {
+			msg = fmt.Sprintf("local agent TLS/certificate verification failed (%s: %v)", state, lastErr)
+		} else {
+			msg = fmt.Sprintf("local agent TLS/certificate verification failed (%s)", state)
+		}
 		select {
-		case la.errorCh <- fmt.Errorf("local agent terminal state: %s", state):
+		case la.errorCh <- fmt.Errorf("%s", msg):
 		default:
 		}
 	}

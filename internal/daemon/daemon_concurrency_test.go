@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/YourDoritos/pvpn/internal/api"
 	"github.com/YourDoritos/pvpn/internal/config"
 	"github.com/YourDoritos/pvpn/internal/ipc"
+	"github.com/YourDoritos/pvpn/internal/vpn"
 )
 
 func TestBroadcast_NonReadingClientDoesNotBlockOthersOrRemoval(t *testing.T) {
@@ -299,4 +301,31 @@ func TestDaemon_ConnectDisconnectStatusRaceStress(t *testing.T) {
 	if conn != nil {
 		t.Fatal("d.conn remained non-nil after final cmdDisconnect")
 	}
+}
+
+func TestDaemon_StatsBroadcasterLifecycle(t *testing.T) {
+	d := New(config.DefaultConfig(), api.NewClient(nil), nil)
+	defer d.cancel()
+
+	c1 := vpn.NewConnection(nil, nil)
+	c2 := vpn.NewConnection(nil, nil)
+
+	before := runtime.NumGoroutine()
+	d.mu.Lock()
+	d.conn = c1
+	d.startStatsBroadcasterLocked(c1)
+	d.conn = c2
+	d.startStatsBroadcasterLocked(c2)
+	d.mu.Unlock()
+
+	// Stop via cmdDisconnect must cancel the active broadcaster promptly.
+	_ = d.cmdDisconnect()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= before {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("R-4 regression: stats broadcaster goroutine leaked (before=%d after=%d)", before, runtime.NumGoroutine())
 }

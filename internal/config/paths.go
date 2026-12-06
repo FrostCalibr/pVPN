@@ -30,6 +30,18 @@ func DataDir() string {
 	return dataDir
 }
 
+// SetDirsForTest overrides config and data directories for tests and returns
+// a restore function.
+func SetDirsForTest(cfgDir, datDir string) func() {
+	oldCfg, oldDat := configDir, dataDir
+	configDir = cfgDir
+	dataDir = datDir
+	return func() {
+		configDir = oldCfg
+		dataDir = oldDat
+	}
+}
+
 // DebugPaths prints the resolved paths (for troubleshooting).
 func DebugPaths() string {
 	return fmt.Sprintf("config=%s data=%s session=%s", ConfigDir(), DataDir(), SessionFile())
@@ -48,6 +60,11 @@ func SessionFile() string {
 // SessionKeyFile returns the path to the root-only session encryption key.
 func SessionKeyFile() string {
 	return filepath.Join(DataDir(), "session.key")
+}
+
+// LocalAgentCAFile returns the path to an optional rotated Local Agent CA bundle.
+func LocalAgentCAFile() string {
+	return filepath.Join(ConfigDir(), "local-agent-ca.pem")
 }
 
 // ServerCacheFile returns the path to the cached Proton server list.

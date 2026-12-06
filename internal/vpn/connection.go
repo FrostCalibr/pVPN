@@ -146,6 +146,28 @@ func (c *Connection) OnLog(fn func(string)) {
 	c.onLog = fn
 }
 
+func (c *Connection) logFunc() func(string) {
+	c.mu.RLock()
+	fn := c.onLog
+	c.mu.RUnlock()
+	return fn
+}
+
+func (c *Connection) emitLog(msg string) {
+	if fn := c.logFunc(); fn != nil {
+		fn(msg)
+	}
+}
+
+func (c *Connection) emitState(state State) {
+	c.mu.RLock()
+	fn := c.onState
+	c.mu.RUnlock()
+	if fn != nil {
+		fn(state)
+	}
+}
+
 // Info returns the current connection info.
 func (c *Connection) Info() ConnectionInfo {
 	c.mu.RLock()
@@ -208,22 +230,16 @@ func (c *Connection) Connect(ctx context.Context, server *api.LogicalServer, kp 
 
 // connectSmart tries WireGuard first (5s timeout), falls back to stealth.
 func (c *Connection) connectSmart(ctx context.Context, server *api.LogicalServer, kp *api.KeyPair, cert *api.CertificateResponse, certFeatures api.CertificateFeatures, enableKillSwitch bool, customDNS []string) error {
-	if c.onLog != nil {
-		c.onLog("Smart: trying WireGuard...")
-	}
+	c.emitLog("Smart: trying WireGuard...")
 
 	// Try WireGuard with a short 5s probe timeout
 	err := c.connectWithProtocol(ctx, server, kp, cert, certFeatures, enableKillSwitch, "wireguard", customDNS, 5*time.Second)
 	if err == nil {
-		if c.onLog != nil {
-			c.onLog("Smart: WireGuard connected")
-		}
+		c.emitLog("Smart: WireGuard connected")
 		return nil
 	}
 
-	if c.onLog != nil {
-		c.onLog("Smart: WireGuard blocked, switching to Stealth...")
-	}
+	c.emitLog("Smart: WireGuard blocked, switching to Stealth...")
 
 	// WireGuard failed — need fresh keys for the new connection
 	kp2, err2 := api.GenerateKeyPair()
@@ -365,7 +381,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 		}
 
 		sm := stealth.NewStealthManager()
-		sm.OnLog = c.onLog
+		sm.OnLog = c.logFunc()
 		sCfg := &stealth.StealthConfig{
 			PrivateKey: kp.WireGuardPrivateKey,
 			PublicKey:  ps.X25519PublicKey,
@@ -405,7 +421,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 
 	// Step 2: Set up fwmark-based policy routing
 	routes := NewRouteManager(tunnelLink, serverIP)
-	routes.SetOnLog(c.onLog)
+	routes.SetOnLog(c.logFunc())
 	if err := routes.Up(); err != nil {
 		return fmt.Errorf("setup routes: %w", err)
 	}
@@ -419,7 +435,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 	if err != nil {
 		return fmt.Errorf("create local agent: %w", err)
 	}
-	la.onLog = c.onLog
+	la.SetOnLog(c.logFunc())
 	c.mu.Lock()
 	c.la = la
 	c.mu.Unlock()
@@ -486,26 +502,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 
 	// Step 6: Start port forwarding if enabled (must be after full tunnel config)
 	if certFeatures.PortForwarding {
-		// Proton's documentation states two preconditions here: that port
-		// forwarding requires a P2P server, and that it cannot be combined
-		// with moderate (Type 2) NAT. Both were measured against live
-		// servers and neither held.
-		//
-		//   DE#655, no P2P flag, port forwarding on:  port granted,
-		//     UDP and TCP both reachable from outside the tunnel.
-		//   DE#772, P2P, moderate NAT on:             port granted,
-		//     UDP and TCP both reachable.
-		//
-		// So no warning is emitted for either. Warning about conditions we
-		// have not reproduced would teach users to ignore the ones that
-		// are real, and the documentation has already been wrong once
-		// here (see natPMPInternalPort).
-		// The forwarder lives as long as the connection, not as long as
-		// the connect call; teardown ends it via Stop().
-		c.mu.RLock()
-		onLog := c.onLog
-		c.mu.RUnlock()
-		pf := NewPortForwarder(onLog)
+		pf := NewPortForwarder(c.logFunc())
 		c.mu.Lock()
 		c.portFwd = pf
 		c.mu.Unlock()
@@ -531,9 +528,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 	}
 	c.mu.Unlock()
 
-	if c.onState != nil {
-		c.onState(StateConnected)
-	}
+	c.emitState(StateConnected)
 
 	return nil
 }
@@ -672,17 +667,13 @@ func (c *Connection) monitorConnection() {
 					return
 				}
 				log.Printf("System resumed from sleep, checking connection...")
-				if c.onLog != nil {
-					c.onLog("System resumed from sleep, checking connection...")
-				}
+				c.emitLog("System resumed from sleep, checking connection...")
 				// Wait for the network to come back (WiFi reconnect, DHCP, etc.)
 				// then check whether the tunnel survived suspend.
 				if !c.waitForNetwork(ctx, 15*time.Second) {
 					log.Printf("Network not available after wake, triggering reconnect")
 					c.setState(StateReconnecting)
-					if c.onLog != nil {
-						c.onLog("Network not available after wake, reconnecting...")
-					}
+					c.emitLog("Network not available after wake, reconnecting...")
 					c.doReconnect(ctx)
 					return
 				}
@@ -697,16 +688,12 @@ func (c *Connection) monitorConnection() {
 				if err != nil || time.Since(stats.LastHandshake) > 150*time.Second {
 					log.Printf("Connection stale after wake (err=%v), triggering reconnect", err)
 					c.setState(StateReconnecting)
-					if c.onLog != nil {
-						c.onLog("Connection stale after wake, reconnecting...")
-					}
+					c.emitLog("Connection stale after wake, reconnecting...")
 					c.doReconnect(ctx)
 					return
 				}
 				log.Printf("Connection still healthy after wake")
-				if c.onLog != nil {
-					c.onLog("Connection still healthy after wake")
-				}
+				c.emitLog("Connection still healthy after wake")
 				missedHandshakes = 0
 			case <-ticker.C:
 				if c.State() != StateConnected {
@@ -724,9 +711,7 @@ func (c *Connection) monitorConnection() {
 				// If we've missed handshakes for 30s, trigger reconnect
 				if missedHandshakes >= 3 {
 					c.setState(StateReconnecting)
-					if c.onLog != nil {
-						c.onLog("Connection stale, reconnecting...")
-					}
+					c.emitLog("Connection stale, reconnecting...")
 					c.doReconnect(ctx)
 					return
 				}
@@ -796,17 +781,13 @@ retryLoop:
 		// any DNS egress (pre-v0.2.1 F-1 fix).
 
 		log.Printf("Reconnect attempt %d...", attempt)
-		if c.onLog != nil {
-			c.onLog(fmt.Sprintf("Reconnect attempt %d...", attempt))
-		}
+		c.emitLog(fmt.Sprintf("Reconnect attempt %d...", attempt))
 
 		lastAttempt = time.Now()
 		err := c.reconnectAttempt(ctx, server, certFeats, ks, protocol, customDNS, hasKillSwitch)
 		if err == nil {
 			log.Printf("Reconnected successfully")
-			if c.onLog != nil {
-				c.onLog("Reconnected successfully")
-			}
+			c.emitLog("Reconnected successfully")
 			c.monitorConnection()
 			return
 		}
@@ -829,9 +810,7 @@ retryLoop:
 				wait = certRateLimitCooldown
 			}
 			log.Printf("Reconnect: cert API is rate-limiting us, waiting %s before retry", wait)
-			if c.onLog != nil {
-				c.onLog(fmt.Sprintf("Cert API rate-limited, waiting %s...", wait.Round(time.Second)))
-			}
+			c.emitLog(fmt.Sprintf("Cert API rate-limited, waiting %s...", wait.Round(time.Second)))
 		}
 
 		// Wait for the backoff. A wake signal may shorten the wait, but
@@ -1200,9 +1179,7 @@ func (c *Connection) setState(state State) {
 	c.info.LastError = nil
 	c.mu.Unlock()
 
-	if c.onState != nil {
-		c.onState(state)
-	}
+	c.emitState(state)
 }
 
 func (c *Connection) setError(err error) {
@@ -1211,7 +1188,5 @@ func (c *Connection) setError(err error) {
 	c.info.LastError = err
 	c.mu.Unlock()
 
-	if c.onState != nil {
-		c.onState(StateError)
-	}
+	c.emitState(StateError)
 }
